@@ -6,7 +6,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 
 // ---------- Config (override via environment variables) ----------
-const VERSION = "1.8.0";
+const VERSION = "1.9.0";
 const PORT = Number(process.env.PORT) || 3000;
 const API_KEY = process.env.API_KEY || "";                    // empty = auth disabled
 const MAX_TEXT = Number(process.env.MAX_TEXT) || 0;           // characters per request, 0 = unlimited
@@ -16,6 +16,8 @@ const MAX_TIMEOUT_MS = Number(process.env.MAX_TIMEOUT_MS) || 600_000; // hard ce
 const CACHE_MAX_BYTES = 2 * 1024 * 1024;                      // clips larger than this are not cached
 const CACHE_TOTAL_BYTES = (Number(process.env.CACHE_MB) || 48) * 1024 * 1024; // memory ceiling for the cache
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT) || 4;
+const MAX_QUEUE = Number(process.env.MAX_QUEUE) || 20;        // requests allowed to wait for a slot
+const QUEUE_WAIT_MS = Number(process.env.QUEUE_WAIT_MS) || 30_000; // longest wait in line
 const TIMEOUT_MS = Number(process.env.TIMEOUT_MS) || 60_000;  // base timeout; grows with the number of chunks
 const CACHE_MAX = Number(process.env.CACHE_MAX) || 200;       // cached clips
 const MIN_CHUNK = 10;                                         // never split below this many characters
@@ -329,13 +331,29 @@ app.set("trust proxy", 1);
 app.use(express.json({ limit: JSON_LIMIT }));
 
 app.get("/", (_req, res) => res.send("Edge TTS + FFmpeg service is live."));
-app.get("/health", (_req, res) => res.json({ ok: true, version: VERSION, active, cached: cache.size, cacheBytes }));
+app.get("/health", (_req, res) => res.json({ ok: true, version: VERSION, active, queued: queue.length, cached: cache.size, cacheBytes }));
 
 const limiter = RATE_LIMIT > 0
   ? rateLimit({ windowMs: 60_000, limit: RATE_LIMIT, standardHeaders: true, legacyHeaders: false })
   : (_req, _res, next) => next();
 
 let active = 0;
+const queue = []; // first come, first served
+
+function takeSlot(signal) {
+  if (active < MAX_CONCURRENT) { active++; return Promise.resolve(); }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { queue.splice(queue.indexOf(start), 1); reject(signal.reason); };
+    const start = () => { signal.removeEventListener("abort", onAbort); resolve(); };
+    signal.addEventListener("abort", onAbort, { once: true });
+    queue.push(start);
+  });
+}
+function freeSlot() {
+  const next = queue.shift();
+  if (next) next(); // hand the slot straight to the next in line
+  else active--;
+}
 
 app.post("/tts", limiter, async (req, res) => {
   if (!authorized(req)) return res.status(401).json({ error: "Unauthorized" });
@@ -361,16 +379,27 @@ app.post("/tts", limiter, async (req, res) => {
   const cached = cacheGet(key);
   if (cached) return send(cached, true);
 
-  if (active >= MAX_CONCURRENT) {
-    res.set("Retry-After", "2");
+  const busy = () => {
+    res.set("Retry-After", "5");
     return res.status(503).json({ error: "Server busy, retry shortly" });
-  }
+  };
+  if (active >= MAX_CONCURRENT && queue.length >= MAX_QUEUE) return busy();
 
   const client = new AbortController();
   res.on("close", () => { if (!res.writableFinished) client.abort(new Error("client closed")); });
 
-  active++;
   try {
+    await takeSlot(AbortSignal.any([client.signal, AbortSignal.timeout(QUEUE_WAIT_MS)]));
+  } catch {
+    if (!res.destroyed) busy();
+    return;
+  }
+
+  try {
+    // someone else may have made the same clip while this request was waiting
+    const ready = cacheGet(key);
+    if (ready) return send(ready, true);
+
     const chunks = splitText(text); // split once, used for both the timeout and synthesis
     // timeout grows with text length (~1.5 s per chunk), capped by MAX_TIMEOUT_MS
     const timeoutMs = Math.min(MAX_TIMEOUT_MS, TIMEOUT_MS + chunks.length * 1500);
@@ -397,7 +426,7 @@ app.post("/tts", limiter, async (req, res) => {
       res.destroy(); // mid-stream failure: cut off so it is not mistaken for complete audio
     }
   } finally {
-    active--;
+    freeSlot();
   }
 });
 
