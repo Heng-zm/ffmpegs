@@ -6,20 +6,22 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 
 // ---------- Config (override via environment variables) ----------
-const VERSION = "1.7.0-sequential";
+const VERSION = "1.8.0";
 const PORT = Number(process.env.PORT) || 3000;
 const API_KEY = process.env.API_KEY || "";                    // empty = auth disabled
 const MAX_TEXT = Number(process.env.MAX_TEXT) || 0;           // characters per request, 0 = unlimited
 const JSON_LIMIT = process.env.JSON_LIMIT || "5mb";           // max request body size
 const RATE_LIMIT = process.env.RATE_LIMIT === undefined ? 30 : Number(process.env.RATE_LIMIT); // requests/min/IP, 0 = off
 const MAX_TIMEOUT_MS = Number(process.env.MAX_TIMEOUT_MS) || 600_000; // hard ceiling for one request (10 min)
-const CACHE_MAX_BYTES = 2 * 1024 * 1024;                          // clips larger than this are not cached
+const CACHE_MAX_BYTES = 2 * 1024 * 1024;                      // clips larger than this are not cached
+const CACHE_TOTAL_BYTES = (Number(process.env.CACHE_MB) || 48) * 1024 * 1024; // memory ceiling for the cache
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT) || 4;
-const TIMEOUT_MS = Number(process.env.TIMEOUT_MS) || 60_000;   // base timeout; grows with the number of chunks
+const TIMEOUT_MS = Number(process.env.TIMEOUT_MS) || 60_000;  // base timeout; grows with the number of chunks
 const CACHE_MAX = Number(process.env.CACHE_MAX) || 200;       // cached clips
-const CHUNK_MAX = Number(process.env.CHUNK_MAX) || 35;        // max characters per Edge request
 const MIN_CHUNK = 10;                                         // never split below this many characters
-const CHUNK_PARALLEL = Number(process.env.CHUNK_PARALLEL) || 1; // 1 = one chunk at a time (gentlest on Edge)
+const CHUNK_MAX = Math.max(MIN_CHUNK, Number(process.env.CHUNK_MAX) || 35); // max characters per Edge request
+const CHUNK_PARALLEL = Math.max(1, Number(process.env.CHUNK_PARALLEL) || 1); // 1 = gentlest on Edge
+const POOL_IDLE_MS = 20_000;                                  // how long an idle Edge socket is kept warm
 const DEBUG = process.env.DEBUG_TTS === "1";                  // verbose msedge-tts protocol logging
 const DEFAULT_VOICE = process.env.DEFAULT_VOICE || "km-KH-SreymomNeural";
 const VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}-\w+Neural$/;
@@ -41,7 +43,6 @@ const FFMPEG_ARGS = [
   "-ar", "48000",
   "-ac", "1",
   "-f", "ogg",
-  "pipe:1",
 ];
 
 // ---------- Helpers ----------
@@ -49,6 +50,8 @@ const sha = (s) => createHash("sha256").update(s).digest();
 const safeEqual = (a, b) => timingSafeEqual(sha(a), sha(b));
 const authorized = (req) => !API_KEY || safeEqual(String(req.get("x-api-key") || ""), API_KEY);
 const len = (s) => [...s].length; // length in code points (Khmer-safe, no split surrogates)
+const speakable = (t) => /[\p{L}\p{N}\p{M}]/u.test(t);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // "1.25x" -> "+25%", "0.75x" -> "-25%", clamped to 0.5x–2x
 function parseRate(speed) {
@@ -72,13 +75,13 @@ function toSsmlText(text) {
 // seen here with Khmer): short requests pass, longer ones fail. So we send short chunks.
 let wordSegmenter = null;
 try { wordSegmenter = new Intl.Segmenter("km", { granularity: "word" }); } catch {}
+const words = (str) => (wordSegmenter ? [...wordSegmenter.segment(str)].map((s) => s.segment) : [...str]);
 
 function cutByLength(str, max) {
   // Prefer word boundaries (Khmer has few spaces); fall back to a plain code-point cut.
-  const units = wordSegmenter ? [...wordSegmenter.segment(str)].map((s) => s.segment) : [...str];
   const out = [];
   let cur = "";
-  for (const u of units) {
+  for (const u of words(str)) {
     if (cur && len(cur) + len(u) > max) { out.push(cur); cur = ""; }
     cur += u;
     while (len(cur) > max) { const cp = [...cur]; out.push(cp.slice(0, max).join("")); cur = cp.slice(max).join(""); }
@@ -88,17 +91,18 @@ function cutByLength(str, max) {
 }
 
 function splitText(text, max = CHUNK_MAX) {
+  // Latin punctuation needs a following space, so "3.5" stays whole
   const sentences = text.replace(/\r/g, "")
-    .split(/(?<=[។៕.!?\n])\s*/u)
+    .split(/(?<=[។៕\n])\s*|(?<=[.!?])\s+/u)
     .map((s) => s.trim())
     .filter(Boolean);
 
   const pieces = [];
   for (const s of sentences) {
     if (len(s) <= max) { pieces.push(s); continue; }
-    // too long: break on commas/spaces first, then by words/length
+    // too long: break on spaces first (so "1,000" stays whole), then by words/length
     let cur = "";
-    for (const part of s.split(/(?<=[,;:៖])\s*|\s+/u).filter(Boolean)) {
+    for (const part of s.split(/(?<=៖)\s*|\s+/u).filter(Boolean)) {
       if (len(part) > max) {
         if (cur) { pieces.push(cur); cur = ""; }
         pieces.push(...cutByLength(part, max));
@@ -119,33 +123,38 @@ function splitText(text, max = CHUNK_MAX) {
     else merged.push(p);
   }
   // drop chunks with nothing speakable (only punctuation/symbols)
-  return merged.filter((p) => /[\p{L}\p{N}\p{M}]/u.test(p));
+  return merged.filter(speakable);
 }
 
-// Tiny LRU cache (Map preserves insertion order)
+// Tiny LRU cache, bounded by entry count and total bytes
 const cache = new Map();
+let cacheBytes = 0;
 function cacheGet(key) {
   const hit = cache.get(key);
   if (hit) { cache.delete(key); cache.set(key, hit); }
   return hit;
 }
 function cacheSet(key, buf) {
+  if (buf.length > CACHE_MAX_BYTES) return;
+  cacheBytes += buf.length - (cache.get(key)?.length ?? 0);
   cache.set(key, buf);
-  if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+  while (cache.size > CACHE_MAX || cacheBytes > CACHE_TOTAL_BYTES) {
+    const [oldKey, old] = cache.entries().next().value;
+    cache.delete(oldKey);
+    cacheBytes -= old.length;
+  }
 }
 
 async function mapLimit(items, limit, fn, signal) {
-  const results = new Array(items.length);
   let next = 0, failed = false;
   const worker = async (w) => {
     while (!failed && !signal.aborted && next < items.length) {
       const i = next++;
-      try { results[i] = await fn(items[i], i, w); } catch (e) { failed = true; throw e; }
+      try { await fn(items[i], i, w); } catch (e) { failed = true; throw e; }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, (_, w) => worker(w)));
   if (signal.aborted) throw signal.reason;
-  return results;
 }
 
 // Collect an Edge audio stream into one MP3 buffer (and always detach the abort listener)
@@ -165,12 +174,13 @@ function collect(stream, signal) {
   });
 }
 
-// One WebSocket to Edge, reused for the chunks of a request (fewer handshakes = fewer
+// One WebSocket to Edge, reused across chunks and requests (fewer handshakes = fewer
 // connections for Microsoft to throttle). After any failure the socket is discarded.
 class EdgeSession {
   constructor(voice) { this.voice = voice; this.tts = null; }
   async speak(text, rate, signal) {
     try {
+      signal.throwIfAborted();
       if (!this.tts) {
         this.tts = new MsEdgeTTS({ enableLogger: DEBUG, synthesisTimeoutMs: 20_000 });
         await this.tts.setMetadata(this.voice, SOURCE_FORMAT);
@@ -188,12 +198,32 @@ class EdgeSession {
   }
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const speakable = (t) => /[\p{L}\p{N}\p{M}]/u.test(t);
+// Warm sessions shared between requests: skips the handshake on back-to-back calls
+const pool = new Map(); // voice -> [{ session, timer }]
+function acquire(voice) {
+  const entry = pool.get(voice)?.pop();
+  if (!entry) return new EdgeSession(voice);
+  clearTimeout(entry.timer);
+  return entry.session;
+}
+function release(session) {
+  if (!session.tts) return; // failed or never connected
+  const list = pool.get(session.voice) ?? [];
+  if (list.length >= MAX_CONCURRENT) return session.close();
+  const entry = { session };
+  entry.timer = setTimeout(() => {
+    const i = list.indexOf(entry);
+    if (i >= 0) list.splice(i, 1);
+    session.close();
+  }, POOL_IDLE_MS);
+  entry.timer.unref();
+  list.push(entry);
+  pool.set(session.voice, list);
+}
 
 // Split a string near its middle, on a word boundary when possible
 function halve(text) {
-  const units = wordSegmenter ? [...wordSegmenter.segment(text)].map((x) => x.segment) : [...text];
+  const units = words(text);
   const half = len(text) / 2;
   let acc = "", i = 0;
   for (; i < units.length; i++) {
@@ -203,8 +233,6 @@ function halve(text) {
   const a = acc.trim(), b = units.slice(i).join("").trim();
   return a && b && speakable(a) && speakable(b) ? [a, b] : null;
 }
-
-const chunkLimit = () => CHUNK_MAX;
 
 // Edge sometimes closes the socket mid-request. Retry the same text once on a fresh socket after a
 // short pause; only if that also fails, split it in half (at most two levels deep). Splitting
@@ -229,15 +257,17 @@ async function speakChunk(session, text, rate, signal, depth = 0) {
   return Buffer.concat(bufs);
 }
 
-// Long-lived-per-request FFmpeg encoder: MP3 chunks are written in as soon as they are ready,
+// Per-request FFmpeg encoder: MP3 chunks are written in as soon as they are ready,
 // so encoding overlaps with synthesis instead of waiting for the last chunk.
-function startOpus() {
-  const ff = spawn("ffmpeg", FFMPEG_ARGS, { stdio: ["pipe", "pipe", "pipe"] });
+function startOpus(onData) {
+  // when streaming, emit small Ogg pages immediately instead of buffering about 1 s
+  const flush = onData ? ["-page_duration", "200000", "-flush_packets", "1"] : [];
+  const ff = spawn("ffmpeg", [...FFMPEG_ARGS, ...flush, "pipe:1"], { stdio: ["pipe", "pipe", "pipe"] });
   // lower priority so encoding never starves the event loop / Edge WebSockets on a tiny CPU
   try { os.setPriority(ff.pid, 10); } catch {}
   const out = [];
   let stderr = "";
-  ff.stdout.on("data", (c) => out.push(c));
+  ff.stdout.on("data", (c) => { out.push(c); onData?.(c); });
   ff.stderr.on("data", (d) => { if (stderr.length < 2000) stderr += d; });
   ff.stdin.on("error", () => {}); // EPIPE if ffmpeg exits early; reported via `done`
   const done = new Promise((resolve, reject) => {
@@ -258,15 +288,15 @@ function startOpus() {
   };
 }
 
-async function synthesize(text, voice, rate, signal, chunkMax = chunkLimit(voice)) {
-  const chunks = splitText(text, chunkMax);
+async function synthesize(chunks, voice, rate, signal, onData) {
   if (!chunks.length) throw Object.assign(new Error("Nothing speakable in text"), { status: 400 });
 
-  const stop = new AbortController(); // lets an ffmpeg crash cancel the remaining synthesis
+  const stop = new AbortController(); // an ffmpeg crash or a failed chunk cancels the rest
   const sig = AbortSignal.any([signal, stop.signal]);
-  const enc = startOpus();
+  const enc = startOpus(onData);
   enc.done.catch((e) => stop.abort(e));
-  const sessions = Array.from({ length: Math.min(CHUNK_PARALLEL, chunks.length) }, () => new EdgeSession(voice));
+  const sessions = Array.from({ length: Math.min(CHUNK_PARALLEL, chunks.length) }, () => acquire(voice));
+  let ok = false;
 
   try {
     const ready = new Map();
@@ -280,12 +310,15 @@ async function synthesize(text, voice, rate, signal, chunkMax = chunkLimit(voice
       }
     }, sig);
     enc.end();
-    return { opus: await enc.done, chunks: chunks.length };
+    const opus = await enc.done;
+    ok = true;
+    return opus;
   } catch (err) {
+    stop.abort(err); // stops sibling workers from retrying on new sockets
     enc.kill();
     throw err;
   } finally {
-    sessions.forEach((x) => x.close());
+    sessions.forEach((x) => (ok ? release(x) : x.close()));
   }
 }
 
@@ -296,7 +329,7 @@ app.set("trust proxy", 1);
 app.use(express.json({ limit: JSON_LIMIT }));
 
 app.get("/", (_req, res) => res.send("Edge TTS + FFmpeg service is live."));
-app.get("/health", (_req, res) => res.json({ ok: true, version: VERSION, active, cached: cache.size }));
+app.get("/health", (_req, res) => res.json({ ok: true, version: VERSION, active, cached: cache.size, cacheBytes }));
 
 const limiter = RATE_LIMIT > 0
   ? rateLimit({ windowMs: 60_000, limit: RATE_LIMIT, standardHeaders: true, legacyHeaders: false })
@@ -307,7 +340,7 @@ let active = 0;
 app.post("/tts", limiter, async (req, res) => {
   if (!authorized(req)) return res.status(401).json({ error: "Unauthorized" });
 
-  const { text, voice = DEFAULT_VOICE, speed = "1.0x" } = req.body ?? {};
+  const { text, voice = DEFAULT_VOICE, speed = "1.0x", stream = false } = req.body ?? {};
   if (typeof text !== "string" || !text.trim()) return res.status(400).json({ error: "Missing text" });
   if (MAX_TEXT && text.length > MAX_TEXT) return res.status(413).json({ error: `Text exceeds ${MAX_TEXT} characters` });
   if (typeof voice !== "string" || !VOICE_RE.test(voice)) return res.status(400).json({ error: "Invalid voice" });
@@ -335,21 +368,33 @@ app.post("/tts", limiter, async (req, res) => {
 
   const client = new AbortController();
   res.on("close", () => { if (!res.writableFinished) client.abort(new Error("client closed")); });
-  // timeout grows with text length (~1.5 s per chunk), capped by MAX_TIMEOUT_MS
-  const estChunks = splitText(text, chunkLimit(voice)).length;
-  const timeoutMs = Math.min(MAX_TIMEOUT_MS, TIMEOUT_MS + estChunks * 1500);
-  const signal = AbortSignal.any([client.signal, AbortSignal.timeout(timeoutMs)]);
 
   active++;
   try {
-    const { opus } = await synthesize(text, voice, rate, signal);
-    if (opus.length <= CACHE_MAX_BYTES) cacheSet(key, opus);
-    if (!res.destroyed) send(opus, false);
+    const chunks = splitText(text); // split once, used for both the timeout and synthesis
+    // timeout grows with text length (~1.5 s per chunk), capped by MAX_TIMEOUT_MS
+    const timeoutMs = Math.min(MAX_TIMEOUT_MS, TIMEOUT_MS + chunks.length * 1500);
+    const signal = AbortSignal.any([client.signal, AbortSignal.timeout(timeoutMs)]);
+
+    // "stream": true sends audio as it is encoded, so playback can start early
+    const onData = stream === true ? (c) => {
+      if (res.destroyed) return;
+      if (!res.headersSent) res.set({ "Content-Type": "audio/ogg", "Cache-Control": "no-store", "X-Cache": "MISS" });
+      res.write(c);
+    } : undefined;
+
+    const opus = await synthesize(chunks, voice, rate, signal, onData);
+    cacheSet(key, opus);
+    if (res.destroyed) return;
+    if (res.headersSent) res.end(); // already streamed
+    else send(opus, false);
   } catch (err) {
     console.error(`TTS error: ${err.message} (voice=${voice} rate=${rate} len=${len(text)} start=${JSON.stringify(text.slice(0, 40))})`);
     if (!res.headersSent && !res.destroyed) {
       const status = err.status || (err.name === "TimeoutError" ? 504 : 502);
       res.status(status).json({ error: err.status ? err.message : "TTS failed" });
+    } else if (!res.writableEnded) {
+      res.destroy(); // mid-stream failure: cut off so it is not mistaken for complete audio
     }
   } finally {
     active--;
@@ -366,11 +411,13 @@ app.get("/diag", limiter, async (req, res) => {
   const voice = String(req.query.voice || DEFAULT_VOICE);
   if (!VOICE_RE.test(voice)) return res.status(400).json({ error: "Invalid voice" });
   const text = String(req.query.text || "សួស្តី! នេះគឺជាការសាកល្បងបំប្លែងអក្សរជាសំឡេង។ សូមអរគុណសម្រាប់ការប្រើប្រាស់សេវាកម្មនេះ។ សូមឱ្យអ្នកមានថ្ងៃល្អ។").slice(0, 500);
-  const chunkMax = Number(req.query.chunk) || chunkLimit(voice);
+  // a negative value here used to loop forever in cutByLength
+  const chunkMax = Math.max(MIN_CHUNK, Math.floor(Number(req.query.chunk)) || CHUNK_MAX);
   const t0 = Date.now();
   try {
-    const { opus, chunks } = await synthesize(text, voice, "+0%", AbortSignal.timeout(TIMEOUT_MS), chunkMax);
-    res.json({ ok: true, version: VERSION, voice, textLength: len(text), chunkMax, chunks, bytes: opus.length, ms: Date.now() - t0 });
+    const chunks = splitText(text, chunkMax);
+    const opus = await synthesize(chunks, voice, "+0%", AbortSignal.timeout(TIMEOUT_MS));
+    res.json({ ok: true, version: VERSION, voice, textLength: len(text), chunkMax, chunks: chunks.length, bytes: opus.length, ms: Date.now() - t0 });
   } catch (err) {
     res.status(502).json({ ok: false, version: VERSION, voice, textLength: len(text), chunkMax, ms: Date.now() - t0, error: err.message });
   }
@@ -426,7 +473,10 @@ async function probeMulti(name, voice, parallel) {
   return { name, voice, chars: chunks.map(len).join("+"), ok: okCount === chunks.length, okCount, of: chunks.length, ms: Date.now() - t0 };
 }
 
-async function runProbes() {
+let probing = null; // only one probe run at a time
+const runProbes = () => (probing ??= doProbes().finally(() => { probing = null; }));
+
+async function doProbes() {
   const results = [];
   const log = (r) => console.log(
     `PROBE ${r.ok ? "ok  " : "FAIL"} ${r.name.padEnd(14)} ${r.voice} chars=${r.chars}` +
@@ -454,7 +504,8 @@ app.get("/probe", limiter, async (req, res) => {
 
 const server = app.listen(PORT, () => {
   console.log(`Server ${VERSION} running on port ${PORT}`);
-  if (process.env.PROBE_ON_START !== "0") setTimeout(() => runProbes().catch((e) => console.error("probe error", e)), 3000);
+  // opt-in: on a cold start the probes would compete with the request that woke the server
+  if (process.env.PROBE_ON_START === "1") setTimeout(() => runProbes().catch((e) => console.error("probe error", e)), 3000);
 });
 
 for (const sig of ["SIGTERM", "SIGINT"]) {
