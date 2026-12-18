@@ -6,7 +6,7 @@ import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 // ---------- Config (override via environment variables) ----------
 const VERSION = "2.0.0";
 const PORT = Number(process.env.PORT) || 3000;
-const API_KEY = process.env.API_KEY || "";                    // empty = auth disabled
+const API_KEY = (process.env.API_KEY || "").trim();           // required: fail closed when empty
 const MAX_TEXT = Number(process.env.MAX_TEXT) || 0;           // characters per request, 0 = unlimited
 const JSON_LIMIT = process.env.JSON_LIMIT || "5mb";           // max request body size
 const RATE_LIMIT = process.env.RATE_LIMIT === undefined ? 30 : Number(process.env.RATE_LIMIT); // requests/min/IP, 0 = off
@@ -34,7 +34,8 @@ const SOURCE_FORMAT = OUTPUT_FORMAT.WEBM_24KHZ_16BIT_MONO_OPUS || "webm-24khz-16
 // ---------- Helpers ----------
 const sha = (s) => createHash("sha256").update(s).digest();
 const safeEqual = (a, b) => timingSafeEqual(sha(a), sha(b));
-const authorized = (req) => !API_KEY || safeEqual(String(req.get("x-api-key") || ""), API_KEY);
+// Fail closed: an unset API_KEY must never mean "open to the world".
+const authorized = (req) => Boolean(API_KEY) && safeEqual(String(req.get("x-api-key") || req.get("x-tts-secret") || ""), API_KEY);
 const len = (s) => [...s].length; // length in code points (Khmer-safe, no split surrogates)
 const speakable = (t) => /[\p{L}\p{N}\p{M}]/u.test(t);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -686,6 +687,7 @@ function freeSlot() {
 }
 
 app.post("/tts", limiter, async (req, res) => {
+  if (!API_KEY) return res.status(503).json({ error: "Server misconfigured: API_KEY is not set" });
   if (!authorized(req)) return res.status(401).json({ error: "Unauthorized" });
 
   const { text, voice = DEFAULT_VOICE, speed = "1.0x", stream = false } = req.body ?? {};
@@ -766,7 +768,9 @@ app.post("/tts", limiter, async (req, res) => {
 //   /diag?chunk=100000                      same text WITHOUT chunking (to compare)
 // Send header x-api-key if API_KEY is set.
 app.get("/diag", limiter, async (req, res) => {
+  if (!API_KEY) return res.status(503).json({ error: "Server misconfigured: API_KEY is not set" });
   if (!authorized(req)) return res.status(401).json({ error: "Unauthorized" });
+  if (process.env.ALLOW_DIAG !== "1") return res.status(404).json({ error: "Not found" });
   const voice = String(req.query.voice || DEFAULT_VOICE);
   if (!VOICE_RE.test(voice)) return res.status(400).json({ error: "Invalid voice" });
   const text = String(req.query.text || "សួស្តី! នេះគឺជាការសាកល្បងបំប្លែងអក្សរជាសំឡេង។ សូមអរគុណសម្រាប់ការប្រើប្រាស់សេវាកម្មនេះ។ សូមឱ្យអ្នកមានថ្ងៃល្អ។").slice(0, 500);
